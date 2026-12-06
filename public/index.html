@@ -155,11 +155,23 @@ async function newFile() {
   await api(`/api/servers/${cur.id}/file`, "PUT", { path: join(cwd, n), content: "" }); filesTab();
 }
 async function upload(list) {
+  let msg = "";
   for (const f of list) {
     const b64 = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result.split(",")[1]); fr.readAsDataURL(f); });
-    await api(`/api/servers/${cur.id}/file`, "PUT", { path: join(cwd, f.name), content: b64, base64: true });
+    if (f.name.toLowerCase().endsWith(".zip")) {
+      if (!confirm("Unpack " + f.name + "? This replaces your bot files. The session folder is kept.")) continue;
+      try {
+        const r = await api(`/api/servers/${cur.id}/zip`, "POST", { content: b64 });
+        cur.startup = r.startup;
+        msg = "Zip unpacked. Startup command: " + r.startup + ". Go to Console and press Start.";
+      } catch (e) { msg = e.message; }
+    } else {
+      try { await api(`/api/servers/${cur.id}/file`, "PUT", { path: join(cwd, f.name), content: b64, base64: true }); }
+      catch (e) { msg = e.message; }
+    }
   }
-  filesTab();
+  await filesTab();
+  if (msg && $("#err")) $("#err").textContent = msg;
 }
 
 /* settings */
