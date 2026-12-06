@@ -145,16 +145,16 @@ function deploy(id) {
   }
 }
 
-// Work out how to start an uploaded project
-function detectStartup(dir, fallback) {
-  let pkg = {};
-  try { pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")); } catch {}
-  if (pkg.scripts && pkg.scripts.start) return "npm start";
-  if (typeof pkg.main === "string" && /^[\w./-]+$/.test(pkg.main) && fs.existsSync(path.join(dir, pkg.main))) return "node " + pkg.main;
-  for (const f of ["index.js", "bot.js", "main.js", "app.js", "server.js", "src/index.js"]) {
-    if (fs.existsSync(path.join(dir, f))) return "node " + f;
+// Work out how to start an uploaded project (files = what the zip just added)
+function detectStartup(dir, fallback, files = []) {
+  if (files.includes("package.json")) {
+    let pkg = {};
+    try { pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")); } catch {}
+    if (pkg.scripts && pkg.scripts.start) return "npm start";
+    if (typeof pkg.main === "string" && /^[\w./-]+$/.test(pkg.main) && fs.existsSync(path.join(dir, pkg.main))) return "node " + pkg.main;
   }
-  return fallback;
+  const found = ["index.js", "bot.js", "main.js", "app.js", "server.js", "src/index.js"].find((f) => files.includes(f));
+  return found ? "node " + found : fallback;
 }
 
 /* ---------- servers ---------- */
@@ -217,40 +217,56 @@ app.get("/api/servers/:id/logs", auth, own, (req, res) => {
 });
 
 /* ---------- zip upload ---------- */
-app.post("/api/servers/:id/zip", auth, own, h((req, res) => {
-  const id = req.srv.id, root = dirOf(id);
-  if (state(id).proc) throw new Error("Stop the server before uploading a zip");
+function extractZip(srv, buffer) {
+  const id = srv.id, root = dirOf(id);
+  if (state(id).proc) throw new Error("Stop the server before unpacking a zip");
 
   let zip;
-  try { zip = new AdmZip(Buffer.from(String(req.body.content || ""), "base64")); }
-  catch { throw new Error("That file is not a valid zip"); }
+  try { zip = new AdmZip(buffer); } catch { throw new Error("That file is not a valid zip"); }
 
   const entries = zip.getEntries().filter((e) =>
     !/(^|\/)(__MACOSX|node_modules|\.git)(\/|$)/.test(e.entryName) && !/(^|\/)\.DS_Store$/.test(e.entryName));
   if (!entries.length) throw new Error("The zip is empty");
   if (entries.reduce((n, e) => n + e.header.size, 0) > 200 * 1024 * 1024) throw new Error("Zip is too big once unpacked (200 MB max)");
 
-  // If everything sits inside one folder, unpack its contents instead
+  // If everything sits inside one folder (like a GitHub zip), unpack its contents instead
   const names = entries.map((e) => e.entryName.replace(/\\/g, "/"));
   const top = names[0].split("/")[0];
   const prefix = names.every((n) => n.startsWith(top + "/")) ? top + "/" : "";
 
-  // Replace old bot files but keep the WhatsApp session
-  for (const f of fs.readdirSync(root)) {
-    if (f !== "session") fs.rmSync(path.join(root, f), { recursive: true, force: true });
-  }
-
+  const written = [];
   entries.forEach((e, i) => {
     const rel = names[i].slice(prefix.length);
     if (!rel) return;
     const full = safe(id, rel);
-    if (e.isDirectory) fs.mkdirSync(full, { recursive: true });
-    else { fs.mkdirSync(path.dirname(full), { recursive: true }); fs.writeFileSync(full, e.getData()); }
+    if (e.isDirectory) { fs.mkdirSync(full, { recursive: true }); return; }
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, e.getData());
+    written.push(rel);
   });
+  if (!written.length) throw new Error("The zip had no files in it");
 
-  req.srv.startup = detectStartup(root, req.srv.startup);
+  // A new package.json means the old packages may not match: reinstall on next Start
+  if (written.includes("package.json")) fs.rmSync(path.join(root, "node_modules"), { recursive: true, force: true });
+
+  srv.startup = detectStartup(root, srv.startup, written);
   save();
-  res.json({ ok: true, startup: req.srv.startup });
+  return { startup: srv.startup, files: written.length };
+}
+
+// Upload a zip: the browser sends the raw file
+app.post("/api/servers/:id/zip", auth, own, express.raw({ type: "*/*", limit: "100mb" }), h((req, res) => {
+  if (!Buffer.isBuffer(req.body) || !req.body.length) throw new Error("No file received");
+  res.json({ ok: true, ...extractZip(req.srv, req.body) });
+}));
+
+// Unpack a zip that is already in Files
+app.post("/api/servers/:id/unzip", auth, own, h((req, res) => {
+  const full = safe(req.srv.id, req.body.path);
+  if (!/\.zip$/i.test(full)) throw new Error("That is not a zip file");
+  const result = extractZip(req.srv, fs.readFileSync(full));
+  fs.rmSync(full, { force: true });
+  res.json({ ok: true, ...result });
 }));
 
 /* ---------- files ---------- */
@@ -286,6 +302,18 @@ app.delete("/api/servers/:id/file", auth, own, h((req, res) => {
   if (full === dirOf(req.srv.id)) throw new Error("Can't delete the root folder");
   fs.rmSync(full, { recursive: true, force: true });
   res.json({ ok: true });
+}));
+
+app.post("/api/servers/:id/delete", auth, own, h((req, res) => {
+  const list = Array.isArray(req.body.paths) ? req.body.paths.slice(0, 500) : [];
+  let n = 0;
+  for (const p of list) {
+    const full = safe(req.srv.id, String(p));
+    if (full === dirOf(req.srv.id)) continue;
+    fs.rmSync(full, { recursive: true, force: true });
+    n++;
+  }
+  res.json({ ok: true, deleted: n });
 }));
 
 process.on("SIGINT", () => { Object.keys(runtime).forEach(halt); setTimeout(() => process.exit(), 500); });
