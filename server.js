@@ -3,6 +3,7 @@ const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const AdmZip = require("adm-zip");
 
 const PORT = process.env.PORT || 3000;
 const DOCKER = process.env.DOCKER === "1";            // recommended: isolates every bot
@@ -20,7 +21,7 @@ try { db = JSON.parse(fs.readFileSync(DB_FILE, "utf8")); } catch {}
 const save = () => fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
 
 const app = express();
-app.use(express.json({ limit: "8mb" }));
+app.use(express.json({ limit: "40mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
 /* ---------- accounts ---------- */
@@ -110,7 +111,7 @@ function launch(id, cmd) {
     log(id, `[Panel] Process exited with code ${code}`);
     broadcast(id, "status", "offline");
     const next = s.onExit; s.onExit = null;
-    if (next) next();
+    if (next) next(code);
   });
 }
 
@@ -123,6 +124,37 @@ function halt(id) {
   };
   kill("SIGTERM");
   setTimeout(() => { if (state(id).proc === p) kill("SIGKILL"); }, 5000);
+}
+
+const INSTALL = "npm install --omit=dev --no-audit --no-fund";
+const fixStartup = (c) => (/^[\w./-]+\.(c|m)?js$/.test(c) ? "node " + c : c); // "index.js" -> "node index.js"
+
+// Start = install packages first if needed, then run the bot
+function deploy(id) {
+  const s = state(id), dir = dirOf(id), cmd = db.servers[id].startup;
+  if (s.proc) return;
+  const needsInstall = fs.existsSync(path.join(dir, "package.json")) && !fs.existsSync(path.join(dir, "node_modules"));
+  if (!needsInstall) return launch(id, cmd);
+  log(id, "[Panel] First start: installing packages, this can take a minute...");
+  launch(id, INSTALL);
+  if (s.proc) {
+    s.onExit = (code) => {
+      if (code === 0) launch(id, cmd);
+      else log(id, "[Panel] Install failed. Fix the error above, then press Start again.");
+    };
+  }
+}
+
+// Work out how to start an uploaded project
+function detectStartup(dir, fallback) {
+  let pkg = {};
+  try { pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")); } catch {}
+  if (pkg.scripts && pkg.scripts.start) return "npm start";
+  if (typeof pkg.main === "string" && /^[\w./-]+$/.test(pkg.main) && fs.existsSync(path.join(dir, pkg.main))) return "node " + pkg.main;
+  for (const f of ["index.js", "bot.js", "main.js", "app.js", "server.js", "src/index.js"]) {
+    if (fs.existsSync(path.join(dir, f))) return "node " + f;
+  }
+  return fallback;
 }
 
 /* ---------- servers ---------- */
@@ -145,7 +177,7 @@ app.post("/api/servers", auth, h((req, res) => {
 app.put("/api/servers/:id", auth, own, h((req, res) => {
   const startup = String(req.body.startup || "").trim();
   if (!startup || startup.length > 200) throw new Error("Startup command must be 1-200 characters");
-  req.srv.startup = startup; save(); res.json(view(req.srv));
+  req.srv.startup = fixStartup(startup); save(); res.json(view(req.srv));
 }));
 
 app.delete("/api/servers/:id", auth, own, h((req, res) => {
@@ -159,10 +191,10 @@ app.delete("/api/servers/:id", auth, own, h((req, res) => {
 app.post("/api/servers/:id/power", auth, own, h((req, res) => {
   const id = req.srv.id, s = state(id), cmd = req.srv.startup;
   switch (req.body.action) {
-    case "start": launch(id, cmd); break;
+    case "start": deploy(id); break;
     case "stop": halt(id); break;
-    case "restart": if (s.proc) { s.onExit = () => launch(id, cmd); halt(id); } else launch(id, cmd); break;
-    case "install": launch(id, "npm install --omit=dev --no-audit --no-fund"); break;
+    case "restart": if (s.proc) { s.onExit = () => deploy(id); halt(id); } else deploy(id); break;
+    case "install": launch(id, INSTALL); break;
     default: throw new Error("Unknown action");
   }
   res.json({ ok: true });
@@ -183,6 +215,43 @@ app.get("/api/servers/:id/logs", auth, own, (req, res) => {
   s.logs.forEach((l) => send(res, "log", l));
   req.on("close", () => s.clients.delete(res));
 });
+
+/* ---------- zip upload ---------- */
+app.post("/api/servers/:id/zip", auth, own, h((req, res) => {
+  const id = req.srv.id, root = dirOf(id);
+  if (state(id).proc) throw new Error("Stop the server before uploading a zip");
+
+  let zip;
+  try { zip = new AdmZip(Buffer.from(String(req.body.content || ""), "base64")); }
+  catch { throw new Error("That file is not a valid zip"); }
+
+  const entries = zip.getEntries().filter((e) =>
+    !/(^|\/)(__MACOSX|node_modules|\.git)(\/|$)/.test(e.entryName) && !/(^|\/)\.DS_Store$/.test(e.entryName));
+  if (!entries.length) throw new Error("The zip is empty");
+  if (entries.reduce((n, e) => n + e.header.size, 0) > 200 * 1024 * 1024) throw new Error("Zip is too big once unpacked (200 MB max)");
+
+  // If everything sits inside one folder, unpack its contents instead
+  const names = entries.map((e) => e.entryName.replace(/\\/g, "/"));
+  const top = names[0].split("/")[0];
+  const prefix = names.every((n) => n.startsWith(top + "/")) ? top + "/" : "";
+
+  // Replace old bot files but keep the WhatsApp session
+  for (const f of fs.readdirSync(root)) {
+    if (f !== "session") fs.rmSync(path.join(root, f), { recursive: true, force: true });
+  }
+
+  entries.forEach((e, i) => {
+    const rel = names[i].slice(prefix.length);
+    if (!rel) return;
+    const full = safe(id, rel);
+    if (e.isDirectory) fs.mkdirSync(full, { recursive: true });
+    else { fs.mkdirSync(path.dirname(full), { recursive: true }); fs.writeFileSync(full, e.getData()); }
+  });
+
+  req.srv.startup = detectStartup(root, req.srv.startup);
+  save();
+  res.json({ ok: true, startup: req.srv.startup });
+}));
 
 /* ---------- files ---------- */
 const safe = (id, p = "") => {
