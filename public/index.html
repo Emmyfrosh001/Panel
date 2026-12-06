@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bot Host Panel</title>
+<style>
+  :root { --bg:#111827; --panel:#1f2933; --tab:#3e4c59; --line:#52606d; --text:#e4e7eb; --mut:#9aa5b1; --blue:#2563eb; --red:#b42a2e; --gray:#5f6c7b; --green:#22c55e; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: system-ui, sans-serif; }
+  header { background: var(--panel); padding: .8rem 1rem; display: flex; justify-content: space-between; align-items: center; }
+  header b { font-size: 1.2rem; }
+  main { max-width: 760px; margin: 0 auto; padding: 1rem; }
+  input, textarea, button { font: inherit; padding: .65rem .8rem; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+  input, textarea { width: 100%; margin: .3rem 0; }
+  button { cursor: pointer; background: var(--gray); border: 0; font-weight: 600; color: #fff; }
+  button.blue { background: var(--blue); } button.red { background: var(--red); }
+  .row { display: flex; gap: .6rem; flex-wrap: wrap; } .row > button { flex: 1; }
+  .card { background: var(--panel); border-radius: 8px; padding: 1rem; margin: .7rem 0; }
+  .item { cursor: pointer; display: flex; justify-content: space-between; align-items: center; }
+  .tabs { display: flex; background: var(--tab); border-radius: 6px 6px 0 0; overflow-x: auto; }
+  .tabs div { padding: .8rem 1.1rem; cursor: pointer; color: var(--mut); border-bottom: 3px solid transparent; }
+  .tabs div.on { color: #fff; border-color: #0891b2; }
+  .badge { font-size: .8rem; padding: .2rem .6rem; border-radius: 99px; background: var(--tab); }
+  .badge.running { background: #14532d; color: #86efac; }
+  pre#log { background: #0e1621; margin: .8rem 0 .4rem; padding: .8rem; border-radius: 6px; height: 50vh; overflow: auto; font: 13px/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-all; }
+  .file { display: flex; justify-content: space-between; padding: .65rem .3rem; border-bottom: 1px solid var(--tab); cursor: pointer; }
+  .mut { color: var(--mut); font-size: .9rem; } .err { color: #f87171; min-height: 1.2rem; }
+  textarea.code { height: 50vh; font: 13px/1.45 ui-monospace, Menlo, monospace; }
+</style>
+</head>
+<body>
+<header><b>Bot Host</b><button id="out" onclick="logout()" style="display:none">Log out</button></header>
+<main id="app"></main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const app = $("#app");
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const join = (a, b) => (a ? a + "/" + b : b);
+
+async function api(url, method = "GET", body) {
+  const r = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || r.statusText);
+  return d;
+}
+
+let servers = [], cur = null, es = null, logs = [], cwd = "", items = [];
+
+async function init() {
+  try { await api("/api/me"); $("#out").style.display = ""; listView(); }
+  catch { $("#out").style.display = "none"; authView(); }
+}
+async function logout() { await api("/api/logout", "POST"); if (es) es.close(); init(); }
+
+/* ---- auth ---- */
+function authView() {
+  app.innerHTML = `<div class="card" style="max-width:380px;margin:2rem auto">
+    <h2>Sign in</h2>
+    <input id="u" placeholder="Username" autocapitalize="none" autocomplete="username">
+    <input id="p" type="password" placeholder="Password (8+ characters)" autocomplete="current-password">
+    <div class="row"><button class="blue" onclick="doAuth('login')">Log in</button><button onclick="doAuth('register')">Register</button></div>
+    <p id="err" class="err"></p></div>`;
+}
+async function doAuth(kind) {
+  try { await api("/api/" + kind, "POST", { username: $("#u").value, password: $("#p").value }); init(); }
+  catch (e) { $("#err").textContent = e.message; }
+}
+
+/* ---- server list ---- */
+async function listView() {
+  if (es) { es.close(); es = null; }
+  servers = await api("/api/servers");
+  app.innerHTML = `<h2>Your servers</h2>
+    <div class="card"><div class="row"><input id="sn" placeholder="New server name" style="flex:2"><button class="blue" onclick="createServer()">Create</button></div><p id="err" class="err"></p></div>
+    ${servers.map((s, i) => `<div class="card item" onclick="openServer(${i})"><div><b>${esc(s.name)}</b><div class="mut">${esc(s.startup)}</div></div><span class="badge ${s.status}">${s.status}</span></div>`).join("") || '<p class="mut">No servers yet. Create one to get a WhatsApp bot template.</p>'}`;
+}
+async function createServer() {
+  try { await api("/api/servers", "POST", { name: $("#sn").value }); listView(); }
+  catch (e) { $("#err").textContent = e.message; }
+}
+
+/* ---- server page ---- */
+function openServer(i) {
+  cur = servers[i]; logs = []; cwd = "";
+  app.innerHTML = `<div class="row" style="align-items:center;margin-bottom:.6rem">
+      <button onclick="listView()" style="flex:0">Back</button><b style="flex:1;font-size:1.2rem">${esc(cur.name)}</b><span id="st" class="badge">offline</span></div>
+    <div class="tabs" id="tabs"><div data-t="console">Console</div><div data-t="files">Files</div><div data-t="settings">Settings</div></div>
+    <div id="body"></div>`;
+  $("#tabs").onclick = (e) => e.target.dataset.t && tab(e.target.dataset.t);
+
+  es = new EventSource(`/api/servers/${cur.id}/logs`);
+  es.addEventListener("log", (e) => addLog(JSON.parse(e.data)));
+  es.addEventListener("status", (e) => { const s = JSON.parse(e.data), b = $("#st"); if (b) { b.textContent = s; b.className = "badge " + s; } });
+  tab("console");
+}
+function tab(t) {
+  document.querySelectorAll("#tabs div").forEach((d) => d.classList.toggle("on", d.dataset.t === t));
+  ({ console: consoleTab, files: filesTab, settings: settingsTab })[t]();
+}
+
+/* console */
+const strip = (l) => l.replace(/\x1b\[[0-9;]*m/g, "");
+function addLog(line) {
+  logs.push(strip(line)); if (logs.length > 500) logs.shift();
+  const p = $("#log"); if (p) { p.textContent += strip(line) + "\n"; p.scrollTop = p.scrollHeight; }
+}
+function consoleTab() {
+  $("#body").innerHTML = `<div class="row" style="margin-top:.8rem">
+      <button class="blue" onclick="power('start')">Start</button><button onclick="power('restart')">Restart</button>
+      <button class="red" onclick="power('stop')">Stop</button><button onclick="power('install')">Install</button></div>
+    <pre id="log"></pre>
+    <input id="cmd" placeholder="Type a command and press Enter">`;
+  const p = $("#log"); p.textContent = logs.join("\n") + (logs.length ? "\n" : ""); p.scrollTop = p.scrollHeight;
+  $("#cmd").onkeydown = async (e) => {
+    if (e.key !== "Enter" || !e.target.value) return;
+    await api(`/api/servers/${cur.id}/command`, "POST", { line: e.target.value }); e.target.value = "";
+  };
+}
+async function power(action) { try { await api(`/api/servers/${cur.id}/power`, "POST", { action }); } catch (e) { addLog("[Panel] " + e.message); } }
+
+/* files */
+async function filesTab() {
+  const box = $("#body");
+  try {
+    const d = await api(`/api/servers/${cur.id}/file?path=${encodeURIComponent(cwd)}`);
+    items = d.items;
+    box.innerHTML = `<div class="card"><div class="mut">/home/container/${esc(cwd)}</div>
+      <div class="row" style="margin:.6rem 0"><button onclick="up()">Up</button><button onclick="newFile()">New file</button>
+      <button onclick="$('#up').click()">Upload</button><input id="up" type="file" multiple hidden onchange="upload(this.files)"></div>
+      ${items.map((f, i) => `<div class="file" onclick="openItem(${i})"><span>${f.dir ? "📁 " : ""}${esc(f.name)}</span><span class="mut">${f.dir ? "" : f.size + " B"}</span></div>`).join("") || '<p class="mut">Empty folder.</p>'}
+      <p id="err" class="err"></p></div>`;
+  } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+function up() { cwd = cwd.split("/").slice(0, -1).join("/"); filesTab(); }
+async function openItem(i) {
+  const f = items[i], p = join(cwd, f.name);
+  if (f.dir) { cwd = p; return filesTab(); }
+  try {
+    const d = await api(`/api/servers/${cur.id}/file?path=${encodeURIComponent(p)}`);
+    $("#body").innerHTML = `<div class="card"><div class="mut">${esc(p)}</div>
+      <textarea id="ed" class="code" spellcheck="false">${esc(d.content)}</textarea>
+      <div class="row"><button class="blue" onclick="saveFile('${esc(p)}')">Save</button><button onclick="filesTab()">Back</button>
+      <button class="red" onclick="delFile('${esc(p)}')">Delete</button></div><p id="err" class="err"></p></div>`;
+  } catch (e) { $("#err").textContent = e.message; }
+}
+async function saveFile(p) {
+  try { await api(`/api/servers/${cur.id}/file`, "PUT", { path: p, content: $("#ed").value }); $("#err").textContent = "Saved"; }
+  catch (e) { $("#err").textContent = e.message; }
+}
+async function delFile(p) { if (confirm("Delete " + p + "?")) { await api(`/api/servers/${cur.id}/file?path=${encodeURIComponent(p)}`, "DELETE"); filesTab(); } }
+async function newFile() {
+  const n = prompt("File name"); if (!n) return;
+  await api(`/api/servers/${cur.id}/file`, "PUT", { path: join(cwd, n), content: "" }); filesTab();
+}
+async function upload(list) {
+  for (const f of list) {
+    const b64 = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result.split(",")[1]); fr.readAsDataURL(f); });
+    await api(`/api/servers/${cur.id}/file`, "PUT", { path: join(cwd, f.name), content: b64, base64: true });
+  }
+  filesTab();
+}
+
+/* settings */
+function settingsTab() {
+  $("#body").innerHTML = `<div class="card"><label class="mut">Startup command</label>
+    <input id="su" value="${esc(cur.startup)}"><p class="mut">Use <code>node index.js</code>, not just <code>index.js</code>.</p>
+    <button class="blue" onclick="saveStartup()">Save</button><p id="err" class="err"></p></div>
+    <div class="card"><button class="red" onclick="delServer()">Delete server</button></div>`;
+}
+async function saveStartup() {
+  try { const s = await api(`/api/servers/${cur.id}`, "PUT", { startup: $("#su").value }); cur.startup = s.startup; $("#err").textContent = "Saved"; }
+  catch (e) { $("#err").textContent = e.message; }
+}
+async function delServer() { if (confirm("Delete this server and all its files?")) { await api(`/api/servers/${cur.id}`, "DELETE"); listView(); } }
+
+init();
+</script>
+</body>
+</html>
