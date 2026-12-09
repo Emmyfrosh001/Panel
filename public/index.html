@@ -25,6 +25,9 @@
   .badge.running { background: #14532d; color: #86efac; }
   pre#log { background: #0e1621; margin: .8rem 0 .4rem; padding: .8rem; border-radius: 6px; height: 50vh; overflow: auto; font: 13px/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-all; }
   .file { display: flex; justify-content: space-between; padding: .65rem .3rem; border-bottom: 1px solid var(--tab); cursor: pointer; }
+  input[type=checkbox] { width: 24px; height: 24px; margin: 0 12px 0 0; flex: none; }
+  .file { align-items: center; } .nm { flex: 1; word-break: break-all; padding: .2rem 0; }
+  .ok { color: #86efac; min-height: 1.2rem; }
   .mut { color: var(--mut); font-size: .9rem; } .err { color: #f87171; min-height: 1.2rem; }
   textarea.code { height: 50vh; font: 13px/1.45 ui-monospace, Menlo, monospace; }
 </style>
@@ -121,57 +124,113 @@ function consoleTab() {
 async function power(action) { try { await api(`/api/servers/${cur.id}/power`, "POST", { action }); } catch (e) { addLog("[Panel] " + e.message); } }
 
 /* files */
+let sel = new Set(), flash = "", flashBad = false, curPath = "";
+function say(msg, bad) {
+  flash = msg; flashBad = !!bad;
+  const f = $("#flash"); if (f) { f.textContent = msg; f.className = bad ? "err" : "ok"; }
+}
 async function filesTab() {
   const box = $("#body");
+  sel = new Set();
   try {
     const d = await api(`/api/servers/${cur.id}/file?path=${encodeURIComponent(cwd)}`);
     items = d.items;
     box.innerHTML = `<div class="card"><div class="mut">/home/container/${esc(cwd)}</div>
       <div class="row" style="margin:.6rem 0"><button onclick="up()">Up</button><button onclick="newFile()">New file</button>
       <button onclick="$('#up').click()">Upload</button><input id="up" type="file" multiple hidden onchange="upload(this.files)"></div>
-      ${items.map((f, i) => `<div class="file" onclick="openItem(${i})"><span>${f.dir ? "📁 " : ""}${esc(f.name)}</span><span class="mut">${f.dir ? "" : f.size + " B"}</span></div>`).join("") || '<p class="mut">Empty folder.</p>'}
-      <p id="err" class="err"></p></div>`;
+      <p id="flash" class="${flashBad ? "err" : "ok"}">${esc(flash)}</p>
+      ${items.length ? `<div class="row" style="margin-bottom:.4rem"><button id="selall" onclick="selAll()">Select all</button><button id="delsel" class="red" onclick="delSel()">Delete selected</button></div>` : ""}
+      ${items.map((f, i) => `<div class="file"><input type="checkbox" class="ck" onchange="tog(${i}, this.checked)"><span class="nm" onclick="openItem(${i})">${f.dir ? "📁 " : ""}${esc(f.name)}</span><span class="mut">${f.dir ? "" : f.size + " B"}</span></div>`).join("") || '<p class="mut">Empty folder.</p>'}</div>`;
   } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
-function up() { cwd = cwd.split("/").slice(0, -1).join("/"); filesTab(); }
-async function openItem(i) {
-  const f = items[i], p = join(cwd, f.name);
-  if (f.dir) { cwd = p; return filesTab(); }
-  try {
-    const d = await api(`/api/servers/${cur.id}/file?path=${encodeURIComponent(p)}`);
-    $("#body").innerHTML = `<div class="card"><div class="mut">${esc(p)}</div>
-      <textarea id="ed" class="code" spellcheck="false">${esc(d.content)}</textarea>
-      <div class="row"><button class="blue" onclick="saveFile('${esc(p)}')">Save</button><button onclick="filesTab()">Back</button>
-      <button class="red" onclick="delFile('${esc(p)}')">Delete</button></div><p id="err" class="err"></p></div>`;
-  } catch (e) { $("#err").textContent = e.message; }
+function up() { flash = ""; cwd = cwd.split("/").slice(0, -1).join("/"); filesTab(); }
+
+function updSel() {
+  const b = $("#delsel"), a = $("#selall");
+  if (b) b.textContent = sel.size ? `Delete selected (${sel.size})` : "Delete selected";
+  if (a) a.textContent = items.length && sel.size === items.length ? "Unselect all" : "Select all";
 }
-async function saveFile(p) {
-  try { await api(`/api/servers/${cur.id}/file`, "PUT", { path: p, content: $("#ed").value }); $("#err").textContent = "Saved"; }
+function tog(i, on) { on ? sel.add(i) : sel.delete(i); updSel(); }
+function selAll() {
+  const all = sel.size !== items.length;
+  sel = new Set(all ? items.map((_, i) => i) : []);
+  document.querySelectorAll(".ck").forEach((c) => (c.checked = all));
+  updSel();
+}
+async function delSel() {
+  if (!sel.size) return say("Tick the files you want to delete first.", true);
+  if (!confirm(`Delete ${sel.size} item(s)? This cannot be undone.`)) return;
+  try {
+    const d = await api(`/api/servers/${cur.id}/delete`, "POST", { paths: [...sel].map((i) => join(cwd, items[i].name)) });
+    flash = `Deleted ${d.deleted} item(s).`; flashBad = false;
+  } catch (e) { flash = e.message; flashBad = true; }
+  filesTab();
+}
+
+async function openItem(i) {
+  const f = items[i]; curPath = join(cwd, f.name);
+  if (f.dir) { cwd = curPath; flash = ""; return filesTab(); }
+  if (/\.zip$/i.test(f.name)) {
+    $("#body").innerHTML = `<div class="card"><b>${esc(f.name)}</b>
+      <p class="mut">Unpack it into your server files, then press Start in Console.</p>
+      <div class="row"><button class="blue" onclick="unzipFile()">Unpack</button><button onclick="filesTab()">Back</button><button class="red" onclick="delFile()">Delete</button></div>
+      <p id="flash" class="err"></p></div>`;
+    return;
+  }
+  try {
+    const d = await api(`/api/servers/${cur.id}/file?path=${encodeURIComponent(curPath)}`);
+    $("#body").innerHTML = `<div class="card"><div class="mut">${esc(curPath)}</div>
+      <textarea id="ed" class="code" spellcheck="false">${esc(d.content)}</textarea>
+      <div class="row"><button class="blue" onclick="saveFile()">Save</button><button onclick="filesTab()">Back</button>
+      <button class="red" onclick="delFile()">Delete</button></div><p id="err" class="err"></p></div>`;
+  } catch (e) { say(e.message, true); }
+}
+async function saveFile() {
+  try { await api(`/api/servers/${cur.id}/file`, "PUT", { path: curPath, content: $("#ed").value }); $("#err").textContent = "Saved"; }
   catch (e) { $("#err").textContent = e.message; }
 }
-async function delFile(p) { if (confirm("Delete " + p + "?")) { await api(`/api/servers/${cur.id}/file?path=${encodeURIComponent(p)}`, "DELETE"); filesTab(); } }
+async function delFile() {
+  if (!confirm("Delete " + curPath + "?")) return;
+  await api(`/api/servers/${cur.id}/file?path=${encodeURIComponent(curPath)}`, "DELETE");
+  flash = ""; filesTab();
+}
+async function unzipFile() {
+  say("Unpacking, please wait...");
+  try {
+    const d = await api(`/api/servers/${cur.id}/unzip`, "POST", { path: curPath });
+    cur.startup = d.startup; cwd = "";
+    flash = `Unpacked ${d.files} files. Startup: ${d.startup}. Now open Console and press Start.`; flashBad = false;
+    filesTab();
+  } catch (e) { say(e.message, true); }
+}
 async function newFile() {
   const n = prompt("File name"); if (!n) return;
-  await api(`/api/servers/${cur.id}/file`, "PUT", { path: join(cwd, n), content: "" }); filesTab();
+  await api(`/api/servers/${cur.id}/file`, "PUT", { path: join(cwd, n), content: "" });
+  flash = ""; filesTab();
 }
+
+// Upload: .zip files are unpacked straight away, other files are saved as they are
 async function upload(list) {
-  let msg = "";
-  for (const f of list) {
-    const b64 = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result.split(",")[1]); fr.readAsDataURL(f); });
-    if (f.name.toLowerCase().endsWith(".zip")) {
-      if (!confirm("Unpack " + f.name + "? This replaces your bot files. The session folder is kept.")) continue;
-      try {
-        const r = await api(`/api/servers/${cur.id}/zip`, "POST", { content: b64 });
-        cur.startup = r.startup;
-        msg = "Zip unpacked. Startup command: " + r.startup + ". Go to Console and press Start.";
-      } catch (e) { msg = e.message; }
-    } else {
-      try { await api(`/api/servers/${cur.id}/file`, "PUT", { path: join(cwd, f.name), content: b64, base64: true }); }
-      catch (e) { msg = e.message; }
-    }
+  const files = Array.from(list);
+  const notes = []; let bad = false;
+  for (const f of files) {
+    try {
+      if (/\.zip$/i.test(f.name)) {
+        say("Unpacking " + f.name + ", please wait...");
+        const r = await fetch(`/api/servers/${cur.id}/zip`, { method: "POST", headers: { "Content-Type": "application/zip" }, body: f });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || "Upload failed (" + r.status + ")");
+        cur.startup = d.startup; cwd = "";
+        notes.push(`Unpacked ${f.name} (${d.files} files). Startup: ${d.startup}. Now open Console and press Start.`);
+      } else {
+        const b64 = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result.split(",")[1]); fr.readAsDataURL(f); });
+        await api(`/api/servers/${cur.id}/file`, "PUT", { path: join(cwd, f.name), content: b64, base64: true });
+        notes.push("Uploaded " + f.name + ".");
+      }
+    } catch (e) { bad = true; notes.push(f.name + ": " + e.message); }
   }
+  flash = notes.join(" "); flashBad = bad;
   await filesTab();
-  if (msg && $("#err")) $("#err").textContent = msg;
 }
 
 /* settings */
